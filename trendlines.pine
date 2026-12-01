@@ -1,0 +1,108 @@
+//@version=6
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © drmanalo
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// TREND
+//   Uptrend   = higher highs + higher lows. 
+//   Downtrend = lower highs + lower lows.
+//   A new HL is only confirmed once price breaks above the previous high;
+//   a new LH is only confirmed once price breaks below the previous low.
+//   Uptrend ends when the last confirmed HL is broken; downtrend when the last LH is broken.
+
+indicator("Trendlines and Channels", shorttitle="TLaC", overlay=true, max_lines_count=500, max_labels_count=500, max_bars_back=500)
+
+// ─── Inputs ───────────────────────────────────────────────────────────────────
+// Swings are found by price movement, not by a fixed number of bars.
+// A swing high is fixed once price falls the reversal distance from it, and vice versa.
+// A higher high is labelled as soon as its swing is fixed.
+// A higher low is labelled only once price breaks above the previous swing high.
+// A wick counts as the break, the same test that makes a higher high, so the two always agree.
+// A lower low is labelled as soon as its swing is fixed.
+// A lower high is labelled only once price breaks below the previous swing low (mirror of HL).
+const string G_DET = "Detection"
+revMult = input.float(3.0, "Reversal distance in ATR", minval = 0.1, step = 0.1, group = G_DET, tooltip = "How far price must move back from an extreme before it counts as a swing. Larger ignores smaller wiggles")
+atrLen  = input.int(14, "ATR length", minval = 1, group = G_DET)
+
+const string G_STY = "Style"
+showLabels = input.bool(true, "Show labels", group = G_STY)
+hhColor    = input.color(color.new(#4CAF50, 0), "Higher high", group = G_STY)
+hlColor    = input.color(color.new(#00897B, 0), "Higher low", group = G_STY)
+llColor    = input.color(color.new(#F23645, 0), "Lower low", group = G_STY)
+lhColor    = input.color(color.new(#FF9800, 0), "Lower high", group = G_STY)
+
+// ─── Types ────────────────────────────────────────────────────────────────────
+// A swing point: its price and the bar it sits on.
+type Swing
+    float price
+    int   bar
+
+// A swing waiting for price to break `ref` before it is labelled HL and LH.
+type Pending
+    Swing swing
+    float ref
+
+method draw(Swing s, string txt, bool above, color col) =>
+    if showLabels
+        label.new(s.bar, s.price, txt, style = above ? label.style_label_down : label.style_label_up, color = col, textcolor = color.white, size = size.small)
+
+// ─── State ────────────────────────────────────────────────────────────────────
+var int     dir   = 1       // 1 = tracking an up leg, -1 = tracking a down leg
+var Swing   leg   = na      // extreme of the current leg, not yet a swing
+var Swing   lastH = na      // last swing high
+var Swing   lastL = na      // last swing low
+var Pending pendL = na      // higher low waiting for a break above the swing high before it
+var Pending pendH = na      // lower high waiting for a break below the swing low before it
+
+minDist = ta.atr(atrLen) * revMult
+
+if na(leg)
+    leg := Swing.new(high, bar_index)
+
+// ─── Swing detection ──────────────────────────────────────────────────────────
+if not na(minDist)
+    if dir == 1
+        if high > leg.price
+            leg.price := high
+            leg.bar   := bar_index
+        else if low <= leg.price - minDist
+            // swing high fixed
+            Swing sw = leg
+            if not na(lastH)
+                if sw.price > lastH.price
+                    sw.draw("HH", true, hhColor)
+                else if sw.price < lastH.price and not na(lastL)
+                    pendH := Pending.new(sw, lastL.price)
+            lastH := sw
+            dir   := -1
+            leg   := Swing.new(low, bar_index)
+    else
+        if low < leg.price
+            leg.price := low
+            leg.bar   := bar_index
+        else if high >= leg.price + minDist
+            // swing low fixed
+            Swing sw = leg
+            if not na(lastL)
+                if sw.price < lastL.price
+                    sw.draw("LL", false, llColor)
+                else if sw.price > lastL.price and not na(lastH)
+                    pendL := Pending.new(sw, lastH.price)
+            lastL := sw
+            dir   := 1
+            leg   := Swing.new(high, bar_index)
+
+// ─── Confirm pending swings ───────────────────────────────────────────────────
+if not na(pendL)
+    if low < pendL.swing.price
+        pendL := na                       // undercut before the break, no longer a higher low
+    else if high > pendL.ref
+        pendL.swing.draw("HL", false, hlColor)
+        pendL := na
+
+if not na(pendH)
+    if high > pendH.swing.price
+        pendH := na                       // exceeded before the break, no longer a lower high
+    else if low < pendH.ref
+        pendH.swing.draw("LH", true, lhColor)
+        pendH := na
