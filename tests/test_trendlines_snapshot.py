@@ -3,7 +3,9 @@
 The snapshots in tests/data/trendlines_*.json are read off a live chart. Each holds:
   bars    [time, high, low, close] for the history loaded on the chart
   labels  the script's HH/HL/LL/LH labels in creation order (id), with prices
-  lines   the script's trendlines in creation order, with start/end prices, width, direction
+  lines   the script's lines in creation order, with start/end prices, width, direction and
+          style: "solid" for a trendline, "dashed" for its channel. Snapshots taken before the
+          channel was added have no style, and their channels are not checked.
 
 TradingView gives drawing positions as an index into its own point table, not a bar index, so
 the test compares order and prices instead: TradingView ran the script over more history
@@ -63,10 +65,16 @@ def test_matches_tradingview_snapshot(path: Path):
     assert len(py_labels) >= 10, "too few labels after warm-up to mean anything"
     assert matches_tail(tv_labels, py_labels), "labels differ, " + first_diff(tv_labels, py_labels)
 
-    tv_lines = [
-        ("up" if ln["dir"] == "up" else "down", float(ln["y1"]), float(ln["y2"]), ln["width"])
-        for ln in sorted(snap["lines"], key=lambda x: x["id"])
-    ]
-    start = next((k for k, ln in enumerate(ref.lines) if ln.x1 >= warmup), len(ref.lines))
-    py_lines = [("up" if ln.up else "down", float(ln.y1), float(ln.y2), ln.width) for ln in ref.lines[start:]]
-    assert matches_tail(tv_lines, py_lines), "lines differ, " + first_diff(tv_lines, py_lines)
+    tv_all = sorted(snap["lines"], key=lambda x: x["id"])
+    has_style = all("style" in ln for ln in tv_all)
+    kinds = ("trend", "channel") if has_style else ("trend",)
+    for kind in kinds:
+        tv_lines = [
+            (ln["dir"], float(ln["y1"]), float(ln["y2"]), ln["width"])
+            for ln in tv_all
+            if ("channel" if ln.get("style") == "dashed" else "trend") == kind
+        ]
+        mine = [ln for ln in ref.lines if ln.kind == kind]
+        start = next((k for k, ln in enumerate(mine) if ln.x1 >= warmup), len(mine))
+        py_lines = [("up" if ln.up else "down", float(ln.y1), float(ln.y2), ln.width) for ln in mine[start:]]
+        assert matches_tail(tv_lines, py_lines), f"{kind} lines differ, " + first_diff(tv_lines, py_lines)

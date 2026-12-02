@@ -117,3 +117,46 @@ def test_swing_too_far_off_the_line_is_not_a_touch():
     bars, _ = path(15, 20, 10, 25, 12, 30, 18, 35)
     result = run(bars, rev_mult=3.0, fixed_atr=1.0)
     assert all(v is None for v in result.up_line)
+
+
+# ─── Channels ─────────────────────────────────────────────────────────────────
+
+def channels(res):
+    return [ln for ln in res.lines if ln.kind == "channel"]
+
+
+def test_channel_is_parallel_and_touches_the_farthest_price():
+    bars, w = uptrend_bars()
+    res = run(bars, rev_mult=3.0, fixed_atr=1.0)
+    trend = next(ln for ln in res.lines if ln.kind == "trend")
+    (ch,) = channels(res)
+
+    slope = (trend.y2 - trend.y1) / (trend.x2 - trend.x1)
+    assert abs((ch.y2 - ch.y1) / (ch.x2 - ch.x1) - slope) < 1e-9     # parallel
+    assert ch.x1 == trend.x1 and ch.y1 > trend.y1                     # above the uptrend line
+
+    # contains every bar since the line started, and the farthest one sits on it
+    gaps = [ch.price_at(i) - bars[i].high for i in range(trend.x1, len(bars))]
+    assert min(gaps) > -1e-9
+    assert abs(min(gaps)) < 1e-9
+
+
+def test_channel_widens_when_price_goes_further():
+    bars, w = uptrend_bars()
+    short = run(bars[:-3], rev_mult=3.0, fixed_atr=1.0)
+    full = run(bars, rev_mult=3.0, fixed_atr=1.0)
+    (a,), (b,) = channels(short), channels(full)
+    assert b.y1 > a.y1                                                # the rally to 35 pushed it out
+
+
+def test_channel_ends_with_the_trendline():
+    bars, _ = path(15, 20, 10, 25, 14, 30, 18, 35, 15)
+    res = run(bars, rev_mult=3.0, fixed_atr=1.0)
+    trend = next(ln for ln in res.lines if ln.kind == "trend")
+    (ch,) = channels(res)
+    assert ch.x2 == trend.x2                                          # both stopped on the break bar
+
+
+def test_no_channel_when_switched_off():
+    bars, _ = uptrend_bars()
+    assert channels(run(bars, rev_mult=3.0, fixed_atr=1.0, show_channel=False)) == []

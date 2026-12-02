@@ -34,6 +34,7 @@ class Line:
     y2: float
     width: int = 2
     up: bool = True
+    kind: str = "trend"  # "trend" or "channel"
     created: int = field(default_factory=itertools.count().__next__)  # creation order
 
     def price_at(self, x: int) -> float:
@@ -46,20 +47,26 @@ class Trend:
     up: bool
     points: list[Swing] = field(default_factory=list)
     line: Line | None = None
+    channel: Line | None = None  # parallel to `line`, `off` away on the other side of price
+    off: float | None = None
     touches: int = 0
     drawn: list[Line] = field(default_factory=list)  # every line object, in creation order
 
     def stop(self, i: int) -> None:
-        # end the line at bar i, where it was when it stopped extending
+        # end the line and its channel at bar i, where they were when they stopped extending
         if self.line is not None:
             self.line.x2, self.line.y2 = i, self.line.price_at(i)
             self.line = None
+        if self.channel is not None:
+            self.channel.x2, self.channel.y2 = i, self.channel.price_at(i)
+            self.channel = None
+        self.off = None
 
     def reset(self, s: Swing, i: int) -> None:
         self.stop(i)
         self.points = [s]
 
-    def refit(self, tol: float, min_touches: int) -> None:
+    def refit(self, tol: float, min_touches: int, bars: list[Bar], i: int) -> None:
         n = len(self.points)
         if n < 2:
             return
@@ -85,6 +92,29 @@ class Trend:
             self.line.x1, self.line.y1, self.line.x2, self.line.y2 = a.bar, a.price, last.bar, last.price
             self.line.width = 3 if best_t > min_touches else 2
             self.touches = best_t
+            # measure the channel again: the farthest any earlier bar since the start went
+            # beyond the line on the far side (the current bar is added by update_channel)
+            slope = (last.price - a.price) / (last.bar - a.bar)
+            off = 0.0
+            for k in range(1, min(i - a.bar, 4999) + 1):
+                v = a.price + slope * (i - k - a.bar)
+                b = bars[i - k]
+                off = max(off, b.high - v if self.up else v - b.low)
+            self.off = off
+
+    def update_channel(self, i: int, b: Bar) -> None:
+        """Keep the channel parallel to the line, just beyond the farthest price so far."""
+        if self.line is None:
+            return
+        v = self.line.price_at(i)
+        self.off = max(self.off or 0.0, b.high - v if self.up else v - b.low)
+        o = self.off if self.up else -self.off
+        ln = self.line
+        if self.channel is None:
+            self.channel = Line(ln.x1, ln.y1 + o, ln.x2, ln.y2 + o, width=1, up=self.up, kind="channel")
+            self.drawn.append(self.channel)
+        self.channel.x1, self.channel.y1 = ln.x1, ln.y1 + o
+        self.channel.x2, self.channel.y2 = ln.x2, ln.y2 + o
 
     def check_break(self, i: int, close: float) -> None:
         if self.line is not None:
@@ -109,7 +139,7 @@ class Result:
     events: list[Event]
     up_line: list[float | None]  # value of the active uptrend line at each bar's close
     dn_line: list[float | None]
-    lines: list[Line]  # every trendline drawn, in creation order, with its final points
+    lines: list[Line]  # every trendline and channel drawn, in creation order, with final points
 
 
 def run(
@@ -119,6 +149,7 @@ def run(
     min_touches: int = 3,
     tolerance: float = 0.5,
     fixed_atr: float | None = None,
+    show_channel: bool = True,
 ) -> Result:
     """Run the script's logic over `bars`. `fixed_atr` replaces ta.atr for hand-made tests."""
     atr = [fixed_atr] * len(bars) if fixed_atr is not None else atr_series(bars, atr_len)
@@ -127,9 +158,9 @@ def run(
     leg: Swing | None = None
     last_h: Swing | None = None
     last_l: Swing | None = None
-    pend_l: Pending | None = None
-    pend_h: Pending | None = None
-    up_t, dn_t = Trend(True), Trend(False)
+    pending_low: Pending | None = None
+    pending_high: Pending | None = None
+    uptrend, downtrend = Trend(True), Trend(False)
 
     events: list[Event] = []
     up_line: list[float | None] = []
@@ -142,8 +173,8 @@ def run(
         if leg is None:
             leg = Swing(b.high, i)
 
-        up_t.check_break(i, b.close)
-        dn_t.check_break(i, b.close)
+        uptrend.check_break(i, b.close)
+        downtrend.check_break(i, b.close)
 
         if min_dist is not None and not math.isnan(min_dist):
             if direction == 1:
@@ -155,9 +186,9 @@ def run(
                         if sw.price > last_h.price:
                             events.append(Event("HH", i, sw.bar, sw.price))
                         elif sw.price < last_h.price and last_l is not None:
-                            pend_h = Pending(sw, last_l.price)
-                    if last_h is None or sw.price >= last_h.price or not dn_t.points:
-                        dn_t.reset(sw, i)
+                            pending_high = Pending(sw, last_l.price)
+                    if last_h is None or sw.price >= last_h.price or not downtrend.points:
+                        downtrend.reset(sw, i)
                     last_h = sw
                     direction = -1
                     leg = Swing(b.low, i)
@@ -170,35 +201,39 @@ def run(
                         if sw.price < last_l.price:
                             events.append(Event("LL", i, sw.bar, sw.price))
                         elif sw.price > last_l.price and last_h is not None:
-                            pend_l = Pending(sw, last_h.price)
-                    if last_l is None or sw.price <= last_l.price or not up_t.points:
-                        up_t.reset(sw, i)
+                            pending_low = Pending(sw, last_h.price)
+                    if last_l is None or sw.price <= last_l.price or not uptrend.points:
+                        uptrend.reset(sw, i)
                     last_l = sw
                     direction = 1
                     leg = Swing(b.high, i)
 
-        if pend_l is not None:
-            if b.low < pend_l.swing.price:
-                pend_l = None
-            elif b.high > pend_l.ref:
-                events.append(Event("HL", i, pend_l.swing.bar, pend_l.swing.price))
-                if not up_t.points or up_t.points[-1].bar != pend_l.swing.bar:
-                    up_t.points.append(pend_l.swing)
-                    up_t.refit(a * tolerance, min_touches)
-                pend_l = None
+        if pending_low is not None:
+            if b.low < pending_low.swing.price:
+                pending_low = None
+            elif b.high > pending_low.ref:
+                events.append(Event("HL", i, pending_low.swing.bar, pending_low.swing.price))
+                if not uptrend.points or uptrend.points[-1].bar != pending_low.swing.bar:
+                    uptrend.points.append(pending_low.swing)
+                    uptrend.refit(a * tolerance, min_touches, bars, i)
+                pending_low = None
 
-        if pend_h is not None:
-            if b.high > pend_h.swing.price:
-                pend_h = None
-            elif b.low < pend_h.ref:
-                events.append(Event("LH", i, pend_h.swing.bar, pend_h.swing.price))
-                if not dn_t.points or dn_t.points[-1].bar != pend_h.swing.bar:
-                    dn_t.points.append(pend_h.swing)
-                    dn_t.refit(a * tolerance, min_touches)
-                pend_h = None
+        if pending_high is not None:
+            if b.high > pending_high.swing.price:
+                pending_high = None
+            elif b.low < pending_high.ref:
+                events.append(Event("LH", i, pending_high.swing.bar, pending_high.swing.price))
+                if not downtrend.points or downtrend.points[-1].bar != pending_high.swing.bar:
+                    downtrend.points.append(pending_high.swing)
+                    downtrend.refit(a * tolerance, min_touches, bars, i)
+                pending_high = None
 
-        up_line.append(up_t.line.price_at(i) if up_t.line else None)
-        dn_line.append(dn_t.line.price_at(i) if dn_t.line else None)
+        if show_channel:
+            uptrend.update_channel(i, b)
+            downtrend.update_channel(i, b)
 
-    lines = sorted(up_t.drawn + dn_t.drawn, key=lambda ln: ln.created)
+        up_line.append(uptrend.line.price_at(i) if uptrend.line else None)
+        dn_line.append(downtrend.line.price_at(i) if downtrend.line else None)
+
+    lines = sorted(uptrend.drawn + downtrend.drawn, key=lambda ln: ln.created)
     return Result(events, up_line, dn_line, lines)

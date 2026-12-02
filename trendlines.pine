@@ -34,10 +34,13 @@ lhColor    = input.color(color.new(#FF9800, 0), "Lower high", group = G_STY)
 // Trendlines: an uptrend line connects at least three higher pivot lows,
 // a downtrend line at least three lower pivot highs. A strong line has more than three touches.
 // The line ends when a candle closes through it.
+// Channel: drawn parallel to the trendline, far enough out to contain all
+// the price action since the line started. It ends with the trendline.
 const string G_TL = "Trendlines"
 showLines  = input.bool(true, "Show trendlines", group = G_TL)
 minTouches = input.int(3, "Touches for a valid line", minval = 2, group = G_TL, tooltip = "The course requires three. Set 2 to see lines as they form")
 tolMult    = input.float(0.5, "Touch tolerance in ATR", minval = 0.0, step = 0.1, group = G_TL, tooltip = "How close a swing must be to the line to count as a touch")
+showChannel = input.bool(true, "Show channel", group = G_TL, tooltip = "A dashed line parallel to the trendline that contains all the price action since the line started")
 upColor    = input.color(color.new(#4CAF50, 0), "Uptrend line", group = G_TL)
 dnColor    = input.color(color.new(#F23645, 0), "Downtrend line", group = G_TL)
 
@@ -52,22 +55,30 @@ type Pending
     Swing swing
     float ref
 
-// A series of rising lows (up) or falling highs (down) and the line drawn through them.
+// A series of rising lows (up) or falling highs (down), the line drawn through them,
+// and the channel line parallel to it, `off` away on the other side of price.
 type Trend
     bool         up
     array<Swing> pts
     line         ln
+    line         ch
+    float        off
 
 method draw(Swing s, string txt, bool above, color col) =>
     if showLabels
         label.new(s.bar, s.price, txt, style = above ? label.style_label_down : label.style_label_up, color = col, textcolor = color.white, size = size.small)
 
-// End the current line at this bar and stop extending it.
+// End the current line and its channel at this bar and stop extending them.
 method stop(Trend t) =>
     if not na(t.ln)
         line.set_xy2(t.ln, bar_index, line.get_price(t.ln, bar_index))
         line.set_extend(t.ln, extend.none)
         t.ln := na
+    if not na(t.ch)
+        line.set_xy2(t.ch, bar_index, line.get_price(t.ch, bar_index))
+        line.set_extend(t.ch, extend.none)
+        t.ch := na
+    t.off := na
 
 // Start a new series from swing s.
 method reset(Trend t, Swing s) =>
@@ -107,6 +118,28 @@ method refit(Trend t, float tol) =>
             line.set_xy1(t.ln, a.bar, a.price)
             line.set_xy2(t.ln, last.bar, last.price)
             line.set_width(t.ln, w)
+            // The line may have a new start or slope, so measure the channel again:
+            // the farthest any bar since the start has gone beyond the line, on the far side.
+            float slope  = (last.price - a.price) / (last.bar - a.bar)
+            float off  = 0.0
+            int   span = math.min(bar_index - a.bar, 4999)
+            for k = 1 to span
+                float v = a.price + slope * (bar_index - k - a.bar)
+                off := math.max(off, t.up ? high[k] - v : v - low[k])
+            t.off := off
+
+// Keep the channel line parallel to the trendline, just beyond the farthest price.
+method channel(Trend t) =>
+    if showChannel and not na(t.ln)
+        float v = line.get_price(t.ln, bar_index)
+        t.off   := math.max(nz(t.off), t.up ? high - v : v - low)
+        float o  = t.up ? t.off : -t.off
+        int   x1 = line.get_x1(t.ln)
+        int   x2 = line.get_x2(t.ln)
+        if na(t.ch)
+            t.ch := line.new(x1, line.get_y1(t.ln) + o, x2, line.get_y2(t.ln) + o, extend = extend.right, color = t.up ? upColor : dnColor, style = line.style_dashed, width = 1)
+        line.set_xy1(t.ch, x1, line.get_y1(t.ln) + o)
+        line.set_xy2(t.ch, x2, line.get_y2(t.ln) + o)
 
 // A close through the line ends it and the series behind it.
 method checkBreak(Trend t) =>
@@ -123,10 +156,12 @@ var Swing   lastH = na      // last swing high
 var Swing   lastL = na      // last swing low
 var Pending pendingLow = na       // higher low waiting for a break above the swing high before it
 var Pending pendingHigh = na      // lower high waiting for a break below the swing low before it
-var Trend   upT   = Trend.new(true,  array.new<Swing>(), na)
-var Trend   dnT   = Trend.new(false, array.new<Swing>(), na)
+var Trend   uptrend   = Trend.new(true,  array.new<Swing>())
+var Trend   downtrend   = Trend.new(false, array.new<Swing>())
 
 atr     = ta.atr(atrLen)
+max_bars_back(high, 5000)   // the channel scan looks back over the whole trendline
+max_bars_back(low, 5000)
 minDist = atr * revMult
 
 if na(leg)
@@ -144,8 +179,8 @@ float tLH     = na
 int   tLHBack = na
 
 // ─── Trendline breaks ─────────────────────────────────────────────────────────
-upT.checkBreak()
-dnT.checkBreak()
+uptrend.checkBreak()
+downtrend.checkBreak()
 
 // ─── Swing detection ──────────────────────────────────────────────────────────
 if not na(minDist)
@@ -164,8 +199,8 @@ if not na(minDist)
                 else if sw.price < lastH.price and not na(lastL)
                     pendingHigh := Pending.new(sw, lastL.price)
             // a high that is not lower starts a new downtrend series
-            if na(lastH) or sw.price >= lastH.price or dnT.pts.size() == 0
-                dnT.reset(sw)
+            if na(lastH) or sw.price >= lastH.price or downtrend.pts.size() == 0
+                downtrend.reset(sw)
             lastH := sw
             dir   := -1
             leg   := Swing.new(low, bar_index)
@@ -184,8 +219,8 @@ if not na(minDist)
                 else if sw.price > lastL.price and not na(lastH)
                     pendingLow := Pending.new(sw, lastH.price)
             // a low that is not higher starts a new uptrend series
-            if na(lastL) or sw.price <= lastL.price or upT.pts.size() == 0
-                upT.reset(sw)
+            if na(lastL) or sw.price <= lastL.price or uptrend.pts.size() == 0
+                uptrend.reset(sw)
             lastL := sw
             dir   := 1
             leg   := Swing.new(high, bar_index)
@@ -198,9 +233,9 @@ if not na(pendingLow)
         pendingLow.swing.draw("HL", false, hlColor)
         tHL := pendingLow.swing.price
         tHLBack := bar_index - pendingLow.swing.bar
-        if upT.pts.size() == 0 or upT.pts.last().bar != pendingLow.swing.bar
-            upT.pts.push(pendingLow.swing)
-            upT.refit(atr * tolMult)
+        if uptrend.pts.size() == 0 or uptrend.pts.last().bar != pendingLow.swing.bar
+            uptrend.pts.push(pendingLow.swing)
+            uptrend.refit(atr * tolMult)
         pendingLow := na
 
 if not na(pendingHigh)
@@ -210,10 +245,14 @@ if not na(pendingHigh)
         pendingHigh.swing.draw("LH", true, lhColor)
         tLH := pendingHigh.swing.price
         tLHBack := bar_index - pendingHigh.swing.bar
-        if dnT.pts.size() == 0 or dnT.pts.last().bar != pendingHigh.swing.bar
-            dnT.pts.push(pendingHigh.swing)
-            dnT.refit(atr * tolMult)
+        if downtrend.pts.size() == 0 or downtrend.pts.last().bar != pendingHigh.swing.bar
+            downtrend.pts.push(pendingHigh.swing)
+            downtrend.refit(atr * tolMult)
         pendingHigh := na
+
+// ─── Channels ─────────────────────────────────────────────────────────────────
+uptrend.channel()
+downtrend.channel()
 
 // ─── Test outputs ─────────────────────────────────────────────────────────────
 plot(tHH,     "t_HH",      display = display.data_window)
@@ -224,5 +263,5 @@ plot(tLL,     "t_LL",      display = display.data_window)
 plot(tLLBack, "t_LL_back", display = display.data_window)
 plot(tLH,     "t_LH",      display = display.data_window)
 plot(tLHBack, "t_LH_back", display = display.data_window)
-plot(na(upT.ln) ? na : line.get_price(upT.ln, bar_index), "t_up_line", display = display.data_window)
-plot(na(dnT.ln) ? na : line.get_price(dnT.ln, bar_index), "t_dn_line", display = display.data_window)
+plot(na(uptrend.ln) ? na : line.get_price(uptrend.ln, bar_index), "t_up_line", display = display.data_window)
+plot(na(downtrend.ln) ? na : line.get_price(downtrend.ln, bar_index), "t_dn_line", display = display.data_window)
