@@ -1,2 +1,5 @@
 *.pdf
 *.json
+__pycache__/
+.pytest_cache/
+tests/data/*.json

@@ -121,8 +121,8 @@ var int     dir   = 1       // 1 = tracking an up leg, -1 = tracking a down leg
 var Swing   leg   = na      // extreme of the current leg, not yet a swing
 var Swing   lastH = na      // last swing high
 var Swing   lastL = na      // last swing low
-var Pending pendL = na      // higher low waiting for a break above the swing high before it
-var Pending pendH = na      // lower high waiting for a break below the swing low before it
+var Pending pendingLow = na       // higher low waiting for a break above the swing high before it
+var Pending pendingHigh = na      // lower high waiting for a break below the swing low before it
 var Trend   upT   = Trend.new(true,  array.new<Swing>(), na)
 var Trend   dnT   = Trend.new(false, array.new<Swing>(), na)
 
@@ -131,6 +131,17 @@ minDist = atr * revMult
 
 if na(leg)
     leg := Swing.new(high, bar_index)
+
+// Test outputs: each swing label's price and how many bars back it is drawn, on the bar it is
+// decided. Plotted to the data window only, so a chart data export carries them for tests/.
+float tHH     = na
+int   tHHBack = na
+float tHL     = na
+int   tHLBack = na
+float tLL     = na
+int   tLLBack = na
+float tLH     = na
+int   tLHBack = na
 
 // ─── Trendline breaks ─────────────────────────────────────────────────────────
 upT.checkBreak()
@@ -148,8 +159,10 @@ if not na(minDist)
             if not na(lastH)
                 if sw.price > lastH.price
                     sw.draw("HH", true, hhColor)
+                    tHH := sw.price
+                    tHHBack := bar_index - sw.bar
                 else if sw.price < lastH.price and not na(lastL)
-                    pendH := Pending.new(sw, lastL.price)
+                    pendingHigh := Pending.new(sw, lastL.price)
             // a high that is not lower starts a new downtrend series
             if na(lastH) or sw.price >= lastH.price or dnT.pts.size() == 0
                 dnT.reset(sw)
@@ -166,8 +179,10 @@ if not na(minDist)
             if not na(lastL)
                 if sw.price < lastL.price
                     sw.draw("LL", false, llColor)
+                    tLL := sw.price
+                    tLLBack := bar_index - sw.bar
                 else if sw.price > lastL.price and not na(lastH)
-                    pendL := Pending.new(sw, lastH.price)
+                    pendingLow := Pending.new(sw, lastH.price)
             // a low that is not higher starts a new uptrend series
             if na(lastL) or sw.price <= lastL.price or upT.pts.size() == 0
                 upT.reset(sw)
@@ -176,22 +191,38 @@ if not na(minDist)
             leg   := Swing.new(high, bar_index)
 
 // ─── Confirm pending swings ───────────────────────────────────────────────────
-if not na(pendL)
-    if low < pendL.swing.price
-        pendL := na                       // undercut before the break, no longer a higher low
-    else if high > pendL.ref
-        pendL.swing.draw("HL", false, hlColor)
-        if upT.pts.size() == 0 or upT.pts.last().bar != pendL.swing.bar
-            upT.pts.push(pendL.swing)
+if not na(pendingLow)
+    if low < pendingLow.swing.price
+        pendingLow := na                       // undercut before the break, no longer a higher low
+    else if high > pendingLow.ref
+        pendingLow.swing.draw("HL", false, hlColor)
+        tHL := pendingLow.swing.price
+        tHLBack := bar_index - pendingLow.swing.bar
+        if upT.pts.size() == 0 or upT.pts.last().bar != pendingLow.swing.bar
+            upT.pts.push(pendingLow.swing)
             upT.refit(atr * tolMult)
-        pendL := na
+        pendingLow := na
 
-if not na(pendH)
-    if high > pendH.swing.price
-        pendH := na                       // exceeded before the break, no longer a lower high
-    else if low < pendH.ref
-        pendH.swing.draw("LH", true, lhColor)
-        if dnT.pts.size() == 0 or dnT.pts.last().bar != pendH.swing.bar
-            dnT.pts.push(pendH.swing)
+if not na(pendingHigh)
+    if high > pendingHigh.swing.price
+        pendingHigh := na                       // exceeded before the break, no longer a lower high
+    else if low < pendingHigh.ref
+        pendingHigh.swing.draw("LH", true, lhColor)
+        tLH := pendingHigh.swing.price
+        tLHBack := bar_index - pendingHigh.swing.bar
+        if dnT.pts.size() == 0 or dnT.pts.last().bar != pendingHigh.swing.bar
+            dnT.pts.push(pendingHigh.swing)
             dnT.refit(atr * tolMult)
-        pendH := na
+        pendingHigh := na
+
+// ─── Test outputs ─────────────────────────────────────────────────────────────
+plot(tHH,     "t_HH",      display = display.data_window)
+plot(tHHBack, "t_HH_back", display = display.data_window)
+plot(tHL,     "t_HL",      display = display.data_window)
+plot(tHLBack, "t_HL_back", display = display.data_window)
+plot(tLL,     "t_LL",      display = display.data_window)
+plot(tLLBack, "t_LL_back", display = display.data_window)
+plot(tLH,     "t_LH",      display = display.data_window)
+plot(tLHBack, "t_LH_back", display = display.data_window)
+plot(na(upT.ln) ? na : line.get_price(upT.ln, bar_index), "t_up_line", display = display.data_window)
+plot(na(dnT.ln) ? na : line.get_price(dnT.ln, bar_index), "t_dn_line", display = display.data_window)
