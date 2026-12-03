@@ -35,7 +35,7 @@ class Candle:
 @dataclass
 class Settings:
     session: str = "2200-0600"
-    tz: str = "Europe/London"
+    timezone: str = "Europe/London"
     atr_len: int = 14
     atr_buf: float = 0.05
     rr: float = 1.0
@@ -84,7 +84,7 @@ def hhmm(s: str) -> int:
 
 def run(candles: list[Candle], tf_minutes: int, s: Settings = Settings(),
         fixed_atr: float | None = None) -> Result:
-    zone = ZoneInfo(s.tz)
+    zone = ZoneInfo(s.timezone)
     tf_ms = tf_minutes * MINUTE
     start_min, end_min = hhmm(s.session[:4]), hhmm(s.session[5:9])
 
