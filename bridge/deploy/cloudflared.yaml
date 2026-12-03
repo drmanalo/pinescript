@@ -1,0 +1,41 @@
+# Skip this file if cloudflared already runs in your cluster: just add a public hostname
+# for http://pinescript-bridge.pinescript.svc.cluster.local:8080 to that tunnel.
+#
+# Otherwise create a tunnel in the Cloudflare dashboard (Zero Trust > Networks > Tunnels),
+# add a public hostname, e.g. pinescript.example.com -> http://pinescript-bridge.pinescript.svc.cluster.local:8080,
+# and store its token:
+#   kubectl -n pinescript create secret generic cloudflared --from-literal=TUNNEL_TOKEN=<token>
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cloudflared
+  namespace: trading
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: cloudflared}
+  template:
+    metadata:
+      labels: {app: cloudflared}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+      containers:
+        - name: cloudflared
+          image: cloudflare/cloudflared:latest
+          args: ["tunnel", "--no-autoupdate", "--metrics", "0.0.0.0:2000", "run"]
+          env:
+            - name: TUNNEL_TOKEN
+              valueFrom:
+                secretKeyRef: {name: cloudflared, key: TUNNEL_TOKEN}
+          livenessProbe:
+            httpGet: {path: /ready, port: 2000}
+            periodSeconds: 30
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
