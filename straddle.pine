@@ -1,0 +1,180 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © drmanalo
+
+//@version=6
+strategy("Morning Straddle", "Straddle", overlay = true, pyramiding = 0, max_lines_count = 200,
+     default_qty_type = strategy.percent_of_equity, default_qty_value = 10, process_orders_on_close = false)
+
+// GBP and EUR pairs drift sideways overnight while London and Frankfurt are asleep.
+// The straddle trades the breakout from that quiet range when Europe wakes up.
+//
+// RANGE
+//   The high and low of every bar between 22:00 and 06:00 (London time by default).
+//   The range runs across midnight. A gap of more than 12 hours, such as the weekend, starts a new range.
+//
+// ORDERS, placed on the close of the last range bar so they are live from 06:00
+//   Buy stop  at range high + buffer, stop loss at range low - buffer.
+//   Sell stop at range low - buffer,  stop loss at range high + buffer.
+//   Buffer = ATR x ATR buffer, so the offset scales with the market's volatility.
+//   Target = entry + risk x Risk:Reward (1:1 by default).
+//   "Range midpoint" puts the stop loss in the middle of the range instead, for a tighter stop.
+//
+// MANAGEMENT
+//   OCO on: the first side to fill cancels the other.
+//   OCO off: both stay live. With the stop behind the range, a long stopped out at the
+//   range low is also where the sell stop sits, so the trade reverses.
+//   Entry cutoff (12:00): any side not filled by then is cancelled.
+//   Daily close (22:00): any open trade is closed at market and everything left is cancelled.
+//   Cutoff and close are counted from the end of the range, so they also work across midnight.
+
+// ─── Inputs ───────────────────────────────────────────────────────────────────
+const string G_RNG = "Overnight range"
+rangeSess = input.session("2200-0600", "Range Session", group = G_RNG)
+timezone        = input.string("Europe/London", "Timezone", group = G_RNG, tooltip = "Any IANA name, for example Europe/London or Europe/Berlin")
+showRange = input.bool(true, "Highlight Overnight Range", group = G_RNG)
+
+const string G_ORD = "Orders"
+atrLen  = input.int(14, "ATR Length", minval = 1, group = G_ORD)
+atrBuff  = input.float(0.05, "ATR Buffer (0.05=5%)", minval = 0.0, step = 0.01, group = G_ORD, tooltip = "Entries and stops sit this fraction of ATR beyond the range")
+rr      = input.float(1.0, "Risk:Reward Ratio", minval = 0.1, step = 0.1, group = G_ORD)
+const string SL_BEHIND = "Behind range"
+const string SL_MID    = "Range midpoint"
+slMode  = input.string(SL_BEHIND, "Stop-Loss Placement", options = [SL_BEHIND, SL_MID], group = G_ORD)
+useOco  = input.bool(false, "OCO (cancel opposite)", group = G_ORD)
+
+const string G_CLS = "Daily close"
+useClose = input.bool(true, "Enable daily close", group = G_CLS)
+closeH   = input.int(22, "Close hour", minval = 0, maxval = 23, inline = "cls", group = G_CLS)
+closeM   = input.int(0, ":", minval = 0, maxval = 59, inline = "cls", group = G_CLS)
+
+const string G_CUT = "Entry cutoff"
+useCut = input.bool(true, "Enable entry cutoff (cancel unfilled)", group = G_CUT)
+cutH   = input.int(12, "Cutoff hour", minval = 0, maxval = 23, inline = "cut", group = G_CUT)
+cutM   = input.int(0, ":", minval = 0, maxval = 59, inline = "cut", group = G_CUT)
+
+const string G_ALR = "Automation"
+secret = input.string("", "Webhook secret", group = G_ALR, tooltip = "Same value as WEBHOOK_SECRET in the bridge's Kubernetes secret. Create the alert with \"alert() function calls only\" and the bridge URL as the webhook")
+
+const string G_STY = "Style"
+rangeColor = input.color(color.new(#2962FF, 0), "Range lines", group = G_STY)
+bgColor    = input.color(color.new(#2962FF, 92), "Range background", group = G_STY)
+
+// ─── Time helpers ─────────────────────────────────────────────────────────────
+// Minutes since local midnight in the chosen timezone.
+minuteOfDay(int ts) => hour(ts, timezone) * 60 + minute(ts, timezone)
+
+hhmm(string s) => int(str.tonumber(str.substring(s, 0, 2))) * 60 + int(str.tonumber(str.substring(s, 2, 4)))
+
+startMin = hhmm(str.substring(rangeSess, 0, 4))
+endMin   = hhmm(str.substring(rangeSess, 5, 9))
+
+inSession(int m) => startMin > endMin ? (m >= startMin or m < endMin) : (m >= startMin and m < endMin)
+
+// Minutes from the end of the range to a later clock time, wrapping past midnight.
+sinceEnd(int h, int m) => (h * 60 + m - endMin + 1440) % 1440
+
+cutAfter   = sinceEnd(cutH, cutM)
+closeAfter = sinceEnd(closeH, closeM)
+
+// Webhook message helpers. The day id names the trading day the orders went live on.
+px(float v) => str.tostring(v, format.mintick)
+dayId(int t) => str.format_time(t, "yyyyMMdd", timezone)
+
+// ─── Range ────────────────────────────────────────────────────────────────────
+atrVal  = ta.atr(atrLen)
+inRange = timeframe.isintraday and inSession(minuteOfDay(time))
+// the bar closes at or after the session end, so orders placed on its close are live from then
+rangeEnd = inRange and not inSession(minuteOfDay(time_close))
+
+var float rHi = na
+var float rLo = na
+var int   rStart = na
+var bool  placed = false
+var line  hiLine = na
+var line  loLine = na
+
+newRange = inRange and (not inRange[1] or time - time[1] > 12 * 60 * 60 * 1000)
+if newRange
+    rHi    := high
+    rLo    := low
+    rStart := bar_index
+    placed := false
+    if showRange
+        hiLine := line.new(bar_index, high, bar_index, high, color = rangeColor, width = 1)
+        loLine := line.new(bar_index, low, bar_index, low, color = rangeColor, width = 1)
+else if inRange
+    rHi := math.max(rHi, high)
+    rLo := math.min(rLo, low)
+
+if inRange and showRange and not na(hiLine)
+    line.set_xy1(hiLine, rStart, rHi)
+    line.set_xy2(hiLine, bar_index, rHi)
+    line.set_xy1(loLine, rStart, rLo)
+    line.set_xy2(loLine, bar_index, rLo)
+
+bgcolor(showRange and inRange ? bgColor : na)
+
+// ─── Orders ───────────────────────────────────────────────────────────────────
+var int   placedAt = na     // time the orders went live
+var bool  cutDone  = true
+var bool  closeDone = true
+
+// Place on the last range bar, or on the first bar after it if that bar was missing.
+placeNow = not placed and not na(rHi) and (rangeEnd or (inRange[1] and not inRange))
+if placeNow and not na(atrVal) and rHi > rLo
+    buf = atrBuff * atrVal
+    mid = (rHi + rLo) / 2
+
+    longEntry  = rHi + buf
+    longSL     = slMode == SL_MID ? mid : rLo - buf
+    longTP     = longEntry + rr * (longEntry - longSL)
+    shortEntry = rLo - buf
+    shortSL    = slMode == SL_MID ? mid : rHi + buf
+    shortTP    = shortEntry - rr * (shortSL - shortEntry)
+
+    ocaType = useOco ? strategy.oca.cancel : strategy.oca.none
+    strategy.entry("Long", strategy.long, stop = longEntry, oca_name = "straddle", oca_type = ocaType)
+    strategy.entry("Short", strategy.short, stop = shortEntry, oca_name = "straddle", oca_type = ocaType)
+    strategy.exit("Long X", from_entry = "Long", stop = longSL, limit = longTP)
+    strategy.exit("Short X", from_entry = "Short", stop = shortSL, limit = shortTP)
+
+    // Webhook for the bridge: today's levels, and when the orders expire and get closed.
+    liveAt = rangeEnd ? time_close : time
+    alert('{"secret":"' + secret + '","action":"place","day":"' + dayId(liveAt) + '","symbol":"' + syminfo.ticker
+         + '","oco":' + (useOco ? "true" : "false")
+         + ',"expire":' + (useCut ? str.tostring(liveAt + cutAfter * 60000, "#") : "0")
+         + ',"close_at":' + (useClose ? str.tostring(liveAt + closeAfter * 60000, "#") : "0")
+         + ',"long":{"entry":' + px(longEntry) + ',"sl":' + px(longSL) + ',"tp":' + px(longTP)
+         + '},"short":{"entry":' + px(shortEntry) + ',"sl":' + px(shortSL) + ',"tp":' + px(shortTP) + '}}',
+         alert.freq_once_per_bar_close)
+
+    placedAt  := rangeEnd ? time_close : time
+    cutDone   := not useCut
+    closeDone := not useClose
+if placeNow
+    placed := true
+
+// Minutes the orders have been live by the close of this bar.
+liveFor = na(placedAt) ? na : (time_close - placedAt) / 60000
+
+notify(string action) =>
+    alert('{"secret":"' + secret + '","action":"' + action + '","day":"' + dayId(placedAt)
+         + '","symbol":"' + syminfo.ticker + '"}', alert.freq_once_per_bar_close)
+
+if not cutDone and liveFor >= cutAfter
+    strategy.cancel("Long")
+    strategy.cancel("Short")
+    cutDone := true
+    notify("cancel")
+
+if not closeDone and liveFor >= closeAfter
+    strategy.cancel_all()
+    strategy.close_all(comment = "EOD")
+    closeDone := true
+    notify("close")
+    cutDone   := true
+
+// Range lines run on from the end of the range until the daily close.
+if not inRange and showRange and not na(hiLine) and not na(liveFor) and (not useClose or liveFor <= closeAfter)
+    line.set_x2(hiLine, bar_index)
+    line.set_x2(loLine, bar_index)
