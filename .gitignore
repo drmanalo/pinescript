@@ -2,6 +2,5 @@
 *.json
 __pycache__/
 .pytest_cache/
-tests/data/*.csv
-tests/*.py
+tests/
 pytest.ini
