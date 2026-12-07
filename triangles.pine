@@ -3,17 +3,21 @@
 // © drmanalo
 // ─────────────────────────────────────────────────────────────────────────────
 //
+// Triangles: price swings between two lines that converge to an apex ahead of price.
+// The breakout line is drawn dashed. A close through it is the breakout; a close through the
+// other line, or reaching the apex without a breakout, fails the pattern.
+//
 // Symmetrical Triangle
-//   Price swings between a falling line through lower highs and a rising line through
-//   higher lows. The lines slope towards each other at similar angles and meet ahead of price.
-//   Major trend: the triangle's first swing against the swing of the same kind before it
-//             (higher = uptrend, lower = downtrend).
-//   Counter-trend line: the side running against the major trend, drawn dashed. The falling
-//             upper line in an uptrend, the rising lower line in a downtrend.
-//   Breakout: the first close outside the counter-trend line, in the direction of the trend.
-//   Target:   the triangle's height at its widest point, projected from the breakout
-//             (data window only, not drawn).
-//   A close through the other line, or reaching the apex without a breakout, fails the pattern.
+//   A falling line through lower highs and a rising line through higher lows, sloping
+//   towards each other at similar angles.
+//
+// Ascending Triangle
+//   A flat top through highs at about the same level, and a rising line through higher lows.
+//   Breakout line: the flat top. Bullish.
+//
+// Descending Triangle
+//   A flat bottom through lows at about the same level, and a falling line through lower highs.
+//   Breakout line: the flat bottom. Bearish.
 
 indicator("Triangles", shorttitle="Triangle", overlay=true, max_lines_count=500, max_labels_count=500, max_bars_back=500)
 
@@ -24,10 +28,13 @@ revMult = input.float(1.5, "Reversal distance in ATR", minval = 0.1, step = 0.1,
 atrLen  = input.int(14, "ATR length", minval = 1, group = G_DET)
 
 const string G_Triangle = "Triangle"
+showSym   = input.bool(true, "Symmetrical", inline = "kinds", group = G_Triangle)
+showAsc   = input.bool(true, "Ascending",   inline = "kinds", group = G_Triangle)
+showDesc  = input.bool(true, "Descending",  inline = "kinds", group = G_Triangle)
 minSwings = input.int(4, "Swings in the pattern", minval = 4, group = G_Triangle, tooltip = "Highs and lows together")
 maxSwings = input.int(10, "Most swings to look back over", minval = 4, group = G_Triangle)
-toleranceMult   = input.float(0.75,"Touch tolerance in ATR", minval = 0.0, step = 0.1, group = G_Triangle, tooltip = "How far a swing may break outside the leg of the triangle")
-symRatio  = input.float(0.3,"Symmetry (flatter / steeper slope)", minval = 0.0, maxval = 1.0, step = 0.05, group = G_Triangle, tooltip = "1 means both lines slope equally. Lower accepts more lopsided triangles")
+toleranceMult   = input.float(0.75,"Touch tolerance in ATR", minval = 0.0, step = 0.1, group = G_Triangle, tooltip = "How far a swing may break outside the leg of the triangle. Also how far apart the swings on a flat side may be")
+symRatio  = input.float(0.3,"Symmetry (flatter / steeper slope)", minval = 0.0, maxval = 1.0, step = 0.05, group = G_Triangle, tooltip = "Symmetrical triangles only. 1 means both lines slope equally. Lower accepts more lopsided triangles")
 apexMult  = input.float(3.0,"Apex within N × pattern length", minval = 1.0, step = 0.1, group = G_Triangle, tooltip = "Rejects lines so close to parallel that they meet far in the future")
 
 const string G_STY = "Style"
@@ -37,6 +44,11 @@ bearColor = input.color(color.new(#F23645, 0), "Bearish breakout", group = G_STY
 failColor = input.color(color.new(#787B86, 0), "Failed", group = G_STY)
 
 // ─── Types ────────────────────────────────────────────────────────────────────
+const int NONE = 0
+const int SYM  = 1
+const int ASC  = 2
+const int DESC = 3
+
 type Swing
     float price
     int   bar
@@ -58,10 +70,11 @@ method at(Segment s, float x) =>
 type Triangle
     Segment   upper
     Segment   lower
+    int   kind       // SYM, ASC or DESC
     int   start      // bar of the first swing, where the height is measured
     float height
     float apex       // bar where the two lines meet
-    int   trend      // major trend into the triangle: 1 up, -1 down
+    int   dir        // breakout direction: 1 through the upper line, -1 through the lower
     line  lnU
     line  lnL
 
@@ -71,9 +84,10 @@ apexOf(Segment up, Segment lo) =>
     float sl = lo.slope()
     (lo.y1 - sl * lo.x1 - up.y1 + su * up.x1) / (su - sl)
 
-// Do the swings from index `i0` to the end of `swing` form a symmetrical triangle?
-// Highs must fall and lows rise. Each side's line runs through its first and last swing,
-// and no swing may sit outside its line by more than `tolerance`.
+// Do the swings from index `i0` to the end of `sw` form?
+//   Ascending:    highs within `tolerance` of the highest (a flat top), lows rising.
+//   Descending:   lows within `tolerance` of the lowest (a flat bottom), highs falling.
+//   Symmetrical:  highs falling and lows rising, the slopes no more lopsided than `symRatio`.
 fit(array<Swing> sw, int i0, float tolerance) =>
     Swing fh = na
     Swing lh = na
@@ -81,44 +95,61 @@ fit(array<Swing> sw, int i0, float tolerance) =>
     Swing ll = na
     int   nh = 0
     int   nl = 0
-    bool  ok = true
+    bool  highsFall = true
+    bool  lowsRise  = true
+    float maxH = na
+    float minH = na
+    float maxL = na
+    float minL = na
     for j = i0 to sw.size() - 1
         Swing s = sw.get(j)
         if s.high
             if not na(lh) and s.price >= lh.price
-                ok := false
+                highsFall := false
             if na(fh)
                 fh := s
-            lh := s
-            nh += 1
+            lh   := s
+            nh   += 1
+            maxH := na(maxH) ? s.price : math.max(maxH, s.price)
+            minH := na(minH) ? s.price : math.min(minH, s.price)
         else
             if not na(ll) and s.price <= ll.price
-                ok := false
+                lowsRise := false
             if na(fl)
                 fl := s
-            ll := s
-            nl += 1
-    Segment up = na
-    Segment lo = na
-    if ok and nh >= 2 and nl >= 2
-        up := Segment.new(fh.bar, fh.price, lh.bar, lh.price)
-        lo := Segment.new(fl.bar, fl.price, ll.bar, ll.price)
-        float su = up.slope()
-        float sl = lo.slope()
-        if not (su < 0 and sl > 0)
-            ok := false
-        else if math.min(-su, sl) / math.max(-su, sl) < symRatio
-            ok := false
-        else
+            ll   := s
+            nl   += 1
+            maxL := na(maxL) ? s.price : math.max(maxL, s.price)
+            minL := na(minL) ? s.price : math.min(minL, s.price)
+    int     kind = NONE
+    Segment up   = na
+    Segment lo   = na
+    if nh >= 2 and nl >= 2
+        bool flatTop    = maxH - minH <= tolerance
+        bool flatBottom = maxL - minL <= tolerance
+        if flatTop and not flatBottom and lowsRise
+            kind := ASC
+            up   := Segment.new(fh.bar, maxH, lh.bar, maxH)
+            lo   := Segment.new(fl.bar, fl.price, ll.bar, ll.price)
+        else if flatBottom and not flatTop and highsFall
+            kind := DESC
+            up   := Segment.new(fh.bar, fh.price, lh.bar, lh.price)
+            lo   := Segment.new(fl.bar, minL, ll.bar, minL)
+        else if highsFall and lowsRise
+            up := Segment.new(fh.bar, fh.price, lh.bar, lh.price)
+            lo := Segment.new(fl.bar, fl.price, ll.bar, ll.price)
+            float su = up.slope()
+            float sl = lo.slope()
+            if su < 0 and sl > 0 and math.min(-su, sl) / math.max(-su, sl) >= symRatio
+                kind := SYM
+        if kind != NONE
             for j = i0 to sw.size() - 1
                 Swing s = sw.get(j)
                 float u = up.at(s.bar)
                 float l = lo.at(s.bar)
                 if s.high ? (s.price > u + tolerance or s.price <= l) : (s.price < l - tolerance or s.price >= u)
-                    ok := false
-    else
-        ok := false
-    [ok, up, lo]
+                    kind := NONE
+    [kind, up, lo]
 
 // ─── State ────────────────────────────────────────────────────────────────────
 var int          dir      = 1      // 1 = tracking an up leg, -1 = tracking a down leg
@@ -142,15 +173,15 @@ float tTarget = na
 if not na(active)
     float u = active.upper.at(bar_index)
     float l = active.lower.at(bar_index)
-    bool  isUp = active.trend == 1
+    bool  isUp = active.dir == 1
     int   outcome = na
-    // Only a close through the counter-trend line, in the direction of the major trend, is a
-    // breakout. A close through the other side, or reaching the apex (where the lines have
-    // crossed, so any close is "outside"), fails the pattern.
+    // Only a close through the breakout line, in its direction, is a breakout. A close through
+    // the other side, or reaching the apex (where the lines have crossed, so any close is
+    // "outside"), fails the pattern.
     if bar_index >= active.apex
         outcome := 0
     else if isUp ? close > u : close < l
-        outcome := active.trend
+        outcome := active.dir
     else if close > u or close < l
         outcome := 0
     if not na(outcome)
@@ -198,15 +229,15 @@ if fixed and na(active) and swings.size() >= minSwings
     for k = n to minSwings
         Swing first = swings.get(n - k)
         Swing last  = swings.last()
-        // Major trend from swing structure: the triangle's first swing against the swing of
-        // the same kind before it. A higher high or higher low is an uptrend, lower is down.
-        int trend = 0
-        if n - k >= 2
-            float prev = swings.get(n - k - 2).price
-            trend := first.price > prev ? 1 : first.price < prev ? -1 : 0
-        if first.bar >= freeFrom and trend != 0
-            [ok, up, lo] = fit(swings, n - k, atr * toleranceMult)
-            if ok
+        if first.bar >= freeFrom
+            [kind, up, lo] = fit(swings, n - k, atr * toleranceMult)
+            int trend = 0
+            if n - k >= 2
+                float prev = swings.get(n - k - 2).price
+                trend := first.price > prev ? 1 : first.price < prev ? -1 : 0
+            int bdir = kind == SYM ? trend : kind == ASC ? 1 : kind == DESC ? -1 : 0
+            bool want = kind == SYM ? showSym : kind == ASC ? showAsc : kind == DESC ? showDesc : false
+            if want and bdir != 0
                 float apex = apexOf(up, lo)
                 bool  good = apex > bar_index and apex - first.bar <= apexMult * (last.bar - first.bar)
                 // price since the last swing must still be inside the lines
@@ -217,22 +248,24 @@ if fixed and na(active) and swings.size() >= minSwings
                             good := false
                 if good
                     float height = up.at(first.bar) - lo.at(first.bar)
-                    // the counter-trend side, which price must break to rejoin the trend, is dashed
-                    string styU = trend == 1 ? line.style_dashed : line.style_solid
-                    string styL = trend == 1 ? line.style_solid : line.style_dashed
+                    // the breakout line is dashed
+                    string styU = bdir == 1 ? line.style_dashed : line.style_solid
+                    string styL = bdir == 1 ? line.style_solid : line.style_dashed
                     line lnU = line.new(up.x1, up.y1, up.x2, up.y2, extend = extend.right, color = TriangleColor, width = 2, style = styU)
                     line lnL = line.new(lo.x1, lo.y1, lo.x2, lo.y2, extend = extend.right, color = TriangleColor, width = 2, style = styL)
                     line.new(first.bar, lo.at(first.bar), first.bar, up.at(first.bar), color = TriangleColor, style = line.style_dotted)
-                    label.new(first.bar, up.at(first.bar), trend == 1 ? "Sym △ ↑" : "Sym △ ↓", style = label.style_label_down, color = TriangleColor, textcolor = color.white, size = size.small)
-                    active := Triangle.new(up, lo, first.bar, height, apex, trend, lnU, lnL)
+                    string txt = kind == ASC ? "Asc △" : kind == DESC ? "Desc △" : bdir == 1 ? "Sym △ ↑" : "Sym △ ↓"
+                    label.new(first.bar, up.at(first.bar), txt, style = label.style_label_down, color = TriangleColor, textcolor = color.white, size = size.small)
+                    active := Triangle.new(up, lo, kind, first.bar, height, apex, bdir, lnU, lnL)
                     break
 
 // ─── Alerts ───────────────────────────────────────────────────────────────────
-alertcondition(tBreak == 1,  "Symmetrical Triangle bullish breakout", "Symmetrical Triangle: uptrend resumed, close above the counter-trend line")
-alertcondition(tBreak == -1, "Symmetrical Triangle bearish breakout", "Symmetrical Triangle: downtrend resumed, close below the counter-trend line")
+alertcondition(tBreak == 1,  "Triangle bullish breakout", "Triangle: close above the breakout line")
+alertcondition(tBreak == -1, "Triangle bearish breakout", "Triangle: close below the breakout line")
 
 // ─── Test outputs ─────────────────────────────────────────────────────────────
 plot(na(active) ? na : active.upper.at(bar_index), "t_Triangle_upper",  display = display.data_window)
 plot(na(active) ? na : active.lower.at(bar_index), "t_Triangle_lower",  display = display.data_window)
+plot(na(active) ? na : active.kind,                "t_Triangle_kind",   display = display.data_window)
 plot(tBreak,                                        "t_Triangle_break",  display = display.data_window)
 plot(tTarget,                                       "t_Triangle_target", display = display.data_window)
